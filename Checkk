@@ -1,0 +1,844 @@
+import telebot
+from telebot.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
+import json
+import os
+import time
+import random
+import string
+import threading
+from datetime import datetime, timezone
+import logging
+
+# ════════════════════════════════════════════════════════
+#  CONFIGURATION
+# ════════════════════════════════════════════════════════
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+log = logging.getLogger(__name__)
+
+BOT_TOKEN = "6309034624:AAGoFVJasJ0hkx-QBAOTkfsPVEdWyMs4pjs"
+DATA_FILE  = "bot_data.json"
+
+bot = telebot.TeleBot(BOT_TOKEN)
+user_broadcasts = {}   # in-memory wizard state per user
+
+# ════════════════════════════════════════════════════════
+#  DATA HELPERS
+# ════════════════════════════════════════════════════════
+def load_data():
+    default = {
+        "channels": {},              # cid -> {label, added_by_id, added_by_username, shared_with:[]}
+        "connections": {},           # uid -> [uid, ...]
+        "pending_codes": {},         # connection code -> {uid, uname}
+        "authorized_users": [],      # list of uid strings
+        "valid_codes": [],           # single-use invite codes
+        "scheduled_broadcasts": [],  # list of job dicts
+        "analytics": {}              # cid -> {label, total_sent, total_failed, last_broadcast, history:[]}
+    }
+    if not os.path.exists(DATA_FILE):
+        return default
+    with open(DATA_FILE, "r") as f:
+        try:
+            data = json.load(f)
+            for k in default:
+                if k not in data:
+                    data[k] = default[k]
+            return data
+        except json.JSONDecodeError:
+            return default
+
+def save_data(data):
+    with open(DATA_FILE, "w") as f:
+        json.dump(data, f, indent=4)
+
+def is_auth(uid: str) -> bool:
+    return uid in load_data().get("authorized_users", [])
+
+def generate_code(length=6):
+    return ''.join(random.choices(string.ascii_uppercase + string.digits, k=length))
+
+# ════════════════════════════════════════════════════════
+#  ANALYTICS HELPERS
+# ════════════════════════════════════════════════════════
+def record_broadcast(data, channel_id, channel_label, sender_id, success: bool):
+    a = data.setdefault("analytics", {})
+    e = a.setdefault(channel_id, {
+        "label": channel_label, "total_sent": 0,
+        "total_failed": 0, "last_broadcast": None, "history": []
+    })
+    e["label"] = channel_label
+    now = datetime.now(timezone.utc).isoformat()
+    if success:
+        e["total_sent"] += 1
+    else:
+        e["total_failed"] += 1
+    e["last_broadcast"] = now
+    e["history"].append({"ts": now, "sender": sender_id, "success": success})
+    if len(e["history"]) > 200:
+        e["history"] = e["history"][-200:]
+
+def do_broadcast(channel_ids, from_chat_id, message_id, sender_id, data):
+    sent = failed = 0
+    for cid in channel_ids:
+        label = data.get("channels", {}).get(cid, {}).get("label", cid)
+        try:
+            bot.copy_message(chat_id=cid, from_chat_id=from_chat_id, message_id=message_id)
+            record_broadcast(data, cid, label, sender_id, True)
+            sent += 1
+        except Exception as e:
+            log.warning(f"Failed {cid}: {e}")
+            record_broadcast(data, cid, label, sender_id, False)
+            failed += 1
+        time.sleep(0.1)
+    save_data(data)
+    return sent, failed
+
+# ════════════════════════════════════════════════════════
+#  SCHEDULER THREAD  (runs every 30s in background)
+# ════════════════════════════════════════════════════════
+def scheduler_loop():
+    log.info("Scheduler started.")
+    while True:
+        try:
+            data = load_data()
+            now  = datetime.now(timezone.utc)
+            remaining = []
+            for job in data.get("scheduled_broadcasts", []):
+                if now >= datetime.fromisoformat(job["scheduled_at"]):
+                    sent, failed = do_broadcast(
+                        job["channel_ids"],
+                        from_chat_id=int(job["sender_id"]),
+                        message_id=job["message_id"],
+                        sender_id=job["sender_id"],
+                        data=data
+                    )
+                    try:
+                        bot.send_message(
+                            int(job["sender_id"]),
+                            f"⏰ *Scheduled Broadcast Fired!*\n\n"
+                            f"📌 _{job.get('label','Unnamed')}_\n"
+                            f"✅ Sent: *{sent}*   ❌ Failed: *{failed}*",
+                            parse_mode="Markdown"
+                        )
+                    except Exception:
+                        pass
+                else:
+                    remaining.append(job)
+            data["scheduled_broadcasts"] = remaining
+            save_data(data)
+        except Exception as e:
+            log.error(f"Scheduler error: {e}")
+        time.sleep(30)
+
+threading.Thread(target=scheduler_loop, daemon=True).start()
+
+# ════════════════════════════════════════════════════════
+#  AUTH GATEWAY  — invite-code only, everyone equal
+# ════════════════════════════════════════════════════════
+def auth_menu():
+    m = InlineKeyboardMarkup()
+    m.row(InlineKeyboardButton("🔑 Enter Invite Code", callback_data="auth_login"),
+          InlineKeyboardButton("ℹ️ About",              callback_data="auth_about"))
+    return m
+
+@bot.message_handler(func=lambda msg: not is_auth(str(msg.from_user.id)))
+def enforce_auth(message):
+    text = message.text.strip()
+    data = load_data()
+    if text.upper() in ("/START", "START"):
+        bot.send_message(message.chat.id,
+                         "👋 *Welcome to BroadcastPro!*\n\n"
+                         "A private multi-channel broadcasting platform.\n"
+                         "You need an invite code to get started.",
+                         parse_mode="Markdown", reply_markup=auth_menu())
+        return
+    code = text.upper()
+    if code in data.get("valid_codes", []):
+        data["valid_codes"].remove(code)
+        data["authorized_users"].append(str(message.from_user.id))
+        save_data(data)
+        bot.send_message(message.chat.id,
+                         "✅ *Access Granted!*\n\nWelcome to BroadcastPro. Your account is now active.",
+                         parse_mode="Markdown", reply_markup=main_menu())
+    else:
+        bot.send_message(message.chat.id,
+                         "❌ *Invalid or expired code.* Double-check and try again.",
+                         parse_mode="Markdown", reply_markup=auth_menu())
+
+@bot.callback_query_handler(func=lambda call: not is_auth(str(call.from_user.id)))
+def enforce_auth_callback(call):
+    if call.data == "auth_about":
+        bot.edit_message_text(
+            "ℹ️ *About BroadcastPro*\n\n"
+            "• Broadcast to your own channels instantly\n"
+            "• Collaborate and post to partner channels\n"
+            "• Schedule broadcasts in advance\n"
+            "• Track delivery analytics per channel\n\n"
+            "_Invite-only. Get a code from an existing member._",
+            call.message.chat.id, call.message.message_id,
+            parse_mode="Markdown", reply_markup=auth_menu())
+    elif call.data == "auth_login":
+        bot.edit_message_text("🔑 Type your invite code in the chat now:",
+                              call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+    else:
+        bot.answer_callback_query(call.id, "🔒 Invite-only. Contact an existing member.", show_alert=True)
+
+# ════════════════════════════════════════════════════════
+#  INVITE CODE GENERATION  (any authorized user can do it)
+# ════════════════════════════════════════════════════════
+@bot.message_handler(commands=["invite"])
+def cmd_invite(message):
+    data  = load_data()
+    codes = [generate_code(6) for _ in range(3)]
+    data["valid_codes"].extend(codes)
+    save_data(data)
+    lines = "\n".join(f"• `{c}`" for c in codes)
+    bot.send_message(message.chat.id,
+                     f"🎟️ *Your Invite Codes* (single-use each):\n\n{lines}\n\n"
+                     "_Share these with collaborators to grant access._",
+                     parse_mode="Markdown")
+
+# ════════════════════════════════════════════════════════
+#  MAIN MENU
+# ════════════════════════════════════════════════════════
+MENU_BUTTONS = [
+    "▶️ Start", "📢 Broadcast", "🤝 Collab Post",
+    "🗓️ Schedule", "📋 Scheduled Jobs",
+    "➕ Add Channels", "📋 Check Channels",
+    "🔗 Connect", "⚙️ Manage Sharing",
+    "📊 Analytics", "🎟️ Invite", "❓ Help"
+]
+
+def main_menu():
+    m = ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    m.row(KeyboardButton("▶️ Start"))
+    m.row(KeyboardButton("📢 Broadcast"),    KeyboardButton("🤝 Collab Post"))
+    m.row(KeyboardButton("🗓️ Schedule"),     KeyboardButton("📋 Scheduled Jobs"))
+    m.row(KeyboardButton("➕ Add Channels"), KeyboardButton("📋 Check Channels"))
+    m.row(KeyboardButton("🔗 Connect"),      KeyboardButton("⚙️ Manage Sharing"))
+    m.row(KeyboardButton("📊 Analytics"),    KeyboardButton("🎟️ Invite"))
+    m.row(KeyboardButton("❓ Help"))
+    return m
+
+@bot.message_handler(commands=["start", "menu"])
+def send_welcome(message):
+    bot.send_message(message.chat.id,
+                     f"👋 Welcome back, {message.from_user.first_name}!",
+                     reply_markup=main_menu())
+
+# ════════════════════════════════════════════════════════
+#  MENU ROUTER
+# ════════════════════════════════════════════════════════
+@bot.message_handler(func=lambda msg: msg.text in MENU_BUTTONS)
+def handle_menu_buttons(message):
+    txt     = message.text
+    user_id = str(message.from_user.id)
+    uname   = f"@{message.from_user.username}" if message.from_user.username else user_id
+
+    if txt == "▶️ Start":
+        bot.send_message(message.chat.id, "Bot active. Use the menu below.", reply_markup=main_menu())
+
+    elif txt == "🎟️ Invite":
+        cmd_invite(message)
+
+    elif txt == "➕ Add Channels":
+        bot.send_message(message.chat.id,
+                         "➕ *How to add a channel:*\n\n"
+                         "1. Open your channel settings on Telegram\n"
+                         "2. Go to *Administrators* → Add Admin\n"
+                         "3. Search for this bot and add it\n\n"
+                         "I'll detect it automatically and link it to your account!",
+                         parse_mode="Markdown")
+
+    elif txt == "📋 Check Channels":
+        cmd_scan_channels(message)
+
+    elif txt == "❓ Help":
+        bot.send_message(message.chat.id,
+                         "📖 *BroadcastPro Guide*\n\n"
+                         "📢 *Broadcast* — Send instantly to your channels.\n"
+                         "🤝 *Collab Post* — Post to channels friends shared with you.\n"
+                         "🗓️ *Schedule* — Queue a broadcast for a future date & time.\n"
+                         "📋 *Scheduled Jobs* — View and cancel pending schedules.\n"
+                         "📊 *Analytics* — Delivery stats for your channels.\n"
+                         "🔗 *Connect* — Link accounts with a collaborator.\n"
+                         "⚙️ *Manage Sharing* — Control who can post to your channels.\n"
+                         "🎟️ *Invite* — Generate codes to invite new members.",
+                         parse_mode="Markdown")
+
+    elif txt == "🔗 Connect":
+        data = load_data()
+        code = generate_code()
+        data["pending_codes"][code] = {"uid": user_id, "uname": uname}
+        save_data(data)
+        msg = bot.send_message(
+            message.chat.id,
+            f"🔗 *Your Connection Code:* `{code}`\n\n"
+            "Share this with a collaborator, or reply here with their code to connect:",
+            parse_mode="Markdown"
+        )
+        bot.register_next_step_handler(msg, process_friend_code)
+
+    elif txt == "⚙️ Manage Sharing":
+        data    = load_data()
+        friends = data.get("connections", {}).get(user_id, [])
+        if not friends:
+            bot.send_message(message.chat.id, "❌ No connections yet. Use '🔗 Connect' first.")
+            return
+        markup = InlineKeyboardMarkup()
+        for fuid in friends:
+            try:
+                fname = bot.get_chat(int(fuid)).first_name
+            except Exception:
+                fname = f"User {fuid}"
+            markup.add(InlineKeyboardButton(f"👤 {fname}", callback_data=f"manage_friend_{fuid}"))
+        markup.add(InlineKeyboardButton("❌ Cancel", callback_data="manage_cancel"))
+        bot.send_message(message.chat.id,
+                         "⚙️ *Manage Sharing*\n\nPick a connection to edit their channel access:",
+                         parse_mode="Markdown", reply_markup=markup)
+
+    elif txt == "📢 Broadcast":
+        msg = bot.send_message(message.chat.id,
+                               "📤 *Broadcast to Your Channels*\n\n"
+                               "Send your message now (text, photo, video — anything):",
+                               parse_mode="Markdown")
+        bot.register_next_step_handler(msg, lambda m: receive_broadcast_content(m, "personal"))
+
+    elif txt == "🤝 Collab Post":
+        data = load_data()
+        collaborators = set()
+        for cid, info in data.get("channels", {}).items():
+            if str(info.get("added_by_id")) != user_id and user_id in info.get("shared_with", []):
+                collaborators.add((str(info.get("added_by_id")), info.get("added_by_username", "Unknown")))
+        if not collaborators:
+            bot.send_message(message.chat.id, "❌ No collaborators have shared channels with you yet.")
+            return
+        markup = InlineKeyboardMarkup(row_width=1)
+        for fid, funame in collaborators:
+            markup.add(InlineKeyboardButton(f"👤 {funame}", callback_data=f"collab_select_{fid}_{funame}"))
+        markup.add(InlineKeyboardButton("🌐 All Collaborators", callback_data="collab_select_all_All"))
+        markup.add(InlineKeyboardButton("❌ Cancel", callback_data="bcast_cancel"))
+        bot.send_message(message.chat.id,
+                         "🤝 *Collab Post*\n\nChoose whose network to post to:",
+                         parse_mode="Markdown", reply_markup=markup)
+
+    elif txt == "🗓️ Schedule":
+        data = load_data()
+        my_channels = {cid: info for cid, info in data.get("channels", {}).items()
+                       if str(info.get("added_by_id")) == user_id}
+        if not my_channels:
+            bot.send_message(message.chat.id, "❌ Add some channels first before scheduling.")
+            return
+        user_broadcasts[user_id] = {"type": "schedule", "selected_channels": []}
+        bot.send_message(message.chat.id,
+                         "🗓️ *Schedule a Broadcast*\n\n*Step 1:* Pick the channels, then tap ✅ Done:",
+                         parse_mode="Markdown",
+                         reply_markup=build_channel_select_keyboard(user_id, my_channels, "sched_channels_done"))
+
+    elif txt == "📋 Scheduled Jobs":
+        data = load_data()
+        jobs = [j for j in data.get("scheduled_broadcasts", []) if j["sender_id"] == user_id]
+        if not jobs:
+            bot.send_message(message.chat.id, "📭 No scheduled broadcasts pending.")
+            return
+        lines = ["🗓️ *Your Scheduled Broadcasts:*\n"]
+        for i, j in enumerate(jobs, 1):
+            dt = datetime.fromisoformat(j["scheduled_at"]).strftime("%Y-%m-%d %H:%M UTC")
+            lines.append(f"*{i}.* _{j.get('label','Unnamed')}_\n   ⏰ {dt} → {len(j['channel_ids'])} channel(s)")
+        markup = InlineKeyboardMarkup()
+        for j in jobs:
+            markup.add(InlineKeyboardButton(
+                f"🗑 Cancel: {j.get('label','')[:25]}", callback_data=f"cancel_job_{j['job_id']}"))
+        bot.send_message(message.chat.id, "\n".join(lines), parse_mode="Markdown", reply_markup=markup)
+
+    elif txt == "📊 Analytics":
+        show_analytics(message.chat.id, user_id)
+
+# ════════════════════════════════════════════════════════
+#  ANALYTICS DISPLAY
+# ════════════════════════════════════════════════════════
+def show_analytics(chat_id, user_id):
+    data      = load_data()
+    analytics = data.get("analytics", {})
+    my_cids   = {cid for cid, info in data.get("channels", {}).items()
+                 if str(info.get("added_by_id")) == user_id}
+    collab_cids = {cid for cid, info in data.get("channels", {}).items()
+                   if user_id in info.get("shared_with", [])} & set(analytics.keys())
+    all_cids  = (my_cids & set(analytics.keys())) | collab_cids
+
+    if not all_cids:
+        bot.send_message(chat_id, "📭 No analytics yet. Do a broadcast first to see stats here.")
+        return
+
+    total_sent = total_fail = 0
+    own_lines  = ["📊 *Your Channel Stats*\n"]
+    collab_lines = []
+
+    for cid in all_cids:
+        a   = analytics[cid]
+        s   = a.get("total_sent", 0)
+        f   = a.get("total_failed", 0)
+        tot = s + f
+        rate = f"{round((s/tot)*100)}%" if tot else "—"
+        last = a.get("last_broadcast")
+        last_fmt = datetime.fromisoformat(last).strftime("%b %d, %H:%M") if last else "Never"
+        total_sent += s
+        total_fail += f
+        line = (f"📡 *{a.get('label', cid)}*\n"
+                f"   ✅ {s}  ❌ {f}  📈 {rate}  🕐 {last_fmt}\n")
+        if cid in my_cids:
+            own_lines.append(line)
+        else:
+            collab_lines.append(line)
+
+    parts = own_lines
+    if collab_lines:
+        parts += ["\n🤝 *Collab Channel Stats*\n"] + collab_lines
+
+    tot_all = total_sent + total_fail
+    ov_rate = f"{round((total_sent/tot_all)*100)}%" if tot_all else "—"
+    parts.append(f"\n─────────────────────\n*TOTAL* ✅ {total_sent}  ❌ {total_fail}  📈 {ov_rate}")
+
+    full = "\n".join(parts)
+    for chunk in [full[i:i+4000] for i in range(0, len(full), 4000)]:
+        bot.send_message(chat_id, chunk, parse_mode="Markdown")
+
+# ════════════════════════════════════════════════════════
+#  SCHEDULE WIZARD
+# ════════════════════════════════════════════════════════
+def build_channel_select_keyboard(user_id, channels, confirm_cb):
+    markup   = InlineKeyboardMarkup(row_width=1)
+    selected = user_broadcasts.get(user_id, {}).get("selected_channels", [])
+    for cid, info in channels.items():
+        icon = "✅" if cid in selected else "☐"
+        markup.add(InlineKeyboardButton(f"{icon} {info.get('label', cid)}",
+                                        callback_data=f"bcast_toggle_{cid}"))
+    markup.add(InlineKeyboardButton("✅ Done", callback_data=confirm_cb))
+    return markup
+
+@bot.callback_query_handler(func=lambda call: call.data == "sched_channels_done")
+def sched_channels_done(call):
+    uid = str(call.from_user.id)
+    if not user_broadcasts.get(uid, {}).get("selected_channels"):
+        bot.answer_callback_query(call.id, "⚠️ Select at least one channel first!", show_alert=True)
+        return
+    bot.edit_message_text(
+        "✅ Channels locked!\n\n*Step 2:* Send the message you want to schedule (text / photo / video):",
+        call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+    bot.register_next_step_handler(call.message, sched_receive_message)
+
+def sched_receive_message(message):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    uid = str(message.from_user.id)
+    if uid not in user_broadcasts:
+        return
+    user_broadcasts[uid]["message_id"] = message.message_id
+    msg = bot.send_message(message.chat.id,
+                           "⏰ *Step 3:* When should this go out?\n\n"
+                           "Format: `YYYY-MM-DD HH:MM` (UTC, 24-hr)\n"
+                           "Example: `2025-09-01 08:30`",
+                           parse_mode="Markdown")
+    bot.register_next_step_handler(msg, sched_receive_datetime)
+
+def sched_receive_datetime(message):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    try:
+        dt = datetime.strptime(message.text.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc)
+    except ValueError:
+        msg = bot.send_message(message.chat.id,
+                               "❌ Wrong format. Try: `2025-09-01 08:30`", parse_mode="Markdown")
+        bot.register_next_step_handler(msg, sched_receive_datetime)
+        return
+    if dt <= datetime.now(timezone.utc):
+        msg = bot.send_message(message.chat.id, "❌ That time has already passed. Pick a future time:")
+        bot.register_next_step_handler(msg, sched_receive_datetime)
+        return
+    user_broadcasts[str(message.from_user.id)]["scheduled_at"] = dt.isoformat()
+    msg = bot.send_message(message.chat.id,
+                           "📝 *Step 4:* Give this job a short label (e.g. _Morning Drop_):",
+                           parse_mode="Markdown")
+    bot.register_next_step_handler(msg, sched_receive_label)
+
+def sched_receive_label(message):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    uid   = str(message.from_user.id)
+    if uid not in user_broadcasts:
+        return
+    label = message.text.strip()[:50]
+    b     = user_broadcasts[uid]
+    user_broadcasts[uid]["label"] = label
+    dt_fmt = datetime.fromisoformat(b["scheduled_at"]).strftime("%Y-%m-%d %H:%M UTC")
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("✅ Confirm & Schedule", callback_data="sched_confirm"),
+               InlineKeyboardButton("❌ Cancel",             callback_data="sched_cancel"))
+    bot.send_message(message.chat.id,
+                     f"🗓️ *Review Your Scheduled Broadcast*\n\n"
+                     f"📌 Label: *{label}*\n"
+                     f"⏰ Time: *{dt_fmt}*\n"
+                     f"📡 Channels: *{len(b['selected_channels'])}*\n\n"
+                     "Confirm?",
+                     parse_mode="Markdown", reply_markup=markup)
+
+@bot.callback_query_handler(func=lambda call: call.data in ("sched_confirm", "sched_cancel"))
+def sched_confirm_cb(call):
+    uid = str(call.from_user.id)
+    if call.data == "sched_cancel":
+        bot.edit_message_text("❌ Schedule cancelled.", call.message.chat.id, call.message.message_id)
+        user_broadcasts.pop(uid, None)
+        return
+    b = user_broadcasts.get(uid)
+    if not b:
+        bot.answer_callback_query(call.id, "Session expired.", show_alert=True)
+        return
+    data   = load_data()
+    job_id = generate_code(8)
+    job    = {
+        "job_id":       job_id,
+        "sender_id":    uid,
+        "message_id":   b["message_id"],
+        "channel_ids":  b["selected_channels"],
+        "scheduled_at": b["scheduled_at"],
+        "label":        b.get("label", "Unnamed"),
+        "created_at":   datetime.now(timezone.utc).isoformat()
+    }
+    data["scheduled_broadcasts"].append(job)
+    save_data(data)
+    user_broadcasts.pop(uid, None)
+    dt_fmt = datetime.fromisoformat(job["scheduled_at"]).strftime("%Y-%m-%d %H:%M UTC")
+    bot.edit_message_text(
+        f"✅ *Broadcast Scheduled!*\n\n"
+        f"📌 _{job['label']}_\n"
+        f"⏰ {dt_fmt}\n"
+        f"📡 {len(job['channel_ids'])} channel(s)\n"
+        f"🆔 `{job_id}`",
+        call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cancel_job_"))
+def cancel_job_cb(call):
+    uid    = str(call.from_user.id)
+    job_id = call.data[len("cancel_job_"):]
+    data   = load_data()
+    before = len(data["scheduled_broadcasts"])
+    data["scheduled_broadcasts"] = [
+        j for j in data["scheduled_broadcasts"]
+        if not (j["job_id"] == job_id and j["sender_id"] == uid)
+    ]
+    if len(data["scheduled_broadcasts"]) < before:
+        save_data(data)
+        bot.edit_message_text("🗑 Job cancelled successfully.", call.message.chat.id, call.message.message_id)
+    else:
+        bot.answer_callback_query(call.id, "Job not found or already sent.", show_alert=True)
+
+# ════════════════════════════════════════════════════════
+#  CONNECTION & SHARING LOGIC
+# ════════════════════════════════════════════════════════
+def build_share_keyboard(owner_uid, friend_uid):
+    data  = load_data()
+    markup = InlineKeyboardMarkup(row_width=1)
+    my_ch  = {cid: info for cid, info in data.get("channels", {}).items()
+              if str(info.get("added_by_id")) == owner_uid}
+    if not my_ch:
+        return None
+    for cid, info in my_ch.items():
+        shared = info.get("shared_with", [])
+        icon   = "✅" if friend_uid in shared else "❌"
+        markup.add(InlineKeyboardButton(f"{icon} {info.get('label', cid)}",
+                                        callback_data=f"share_toggle_{friend_uid}_{cid}"))
+    markup.add(InlineKeyboardButton("💾 Save", callback_data=f"share_save_{friend_uid}"))
+    return markup
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("manage_"))
+def handle_manage_cb(call):
+    if call.data == "manage_cancel":
+        bot.edit_message_text("❌ Cancelled.", call.message.chat.id, call.message.message_id)
+        return
+    fuid  = call.data.split("_")[2]
+    myuid = str(call.from_user.id)
+    mk    = build_share_keyboard(myuid, fuid)
+    if mk:
+        try:
+            fname = bot.get_chat(int(fuid)).first_name
+        except Exception:
+            fname = "this user"
+        bot.edit_message_text(f"⚙️ *Sharing with {fname}*\n\nToggle access per channel:",
+                              call.message.chat.id, call.message.message_id,
+                              reply_markup=mk, parse_mode="Markdown")
+    else:
+        bot.edit_message_text("❌ You have no channels to share yet.", call.message.chat.id, call.message.message_id)
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("share_"))
+def handle_share_cb(call):
+    parts  = call.data.split("_")
+    action = parts[1]
+    fuid   = parts[2]
+    if action == "toggle":
+        cid  = "_".join(parts[3:])
+        data = load_data()
+        if cid in data["channels"]:
+            sh = data["channels"][cid].get("shared_with", [])
+            sh.remove(fuid) if fuid in sh else sh.append(fuid)
+            data["channels"][cid]["shared_with"] = sh
+            save_data(data)
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                                      reply_markup=build_share_keyboard(str(call.from_user.id), fuid))
+    elif action == "save":
+        bot.edit_message_text("✅ Sharing preferences saved!", call.message.chat.id, call.message.message_id)
+
+def process_friend_code(message):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    data  = load_data()
+    code  = message.text.strip().upper()
+    pending = data.get("pending_codes", {})
+    if code not in pending:
+        bot.send_message(message.chat.id, "❌ Code not found or expired.")
+        return
+    friend_uid   = pending[code]["uid"]
+    friend_uname = pending[code]["uname"]
+    my_uid       = str(message.from_user.id)
+    my_uname     = f"@{message.from_user.username}" if message.from_user.username else my_uid
+    if friend_uid == my_uid:
+        bot.send_message(message.chat.id, "❌ You can't connect with yourself.")
+        return
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("✅ Accept", callback_data=f"accept_{my_uid}_{my_uname}"),
+               InlineKeyboardButton("❌ Decline", callback_data=f"decline_{my_uid}_{my_uname}"))
+    try:
+        bot.send_message(int(friend_uid),
+                         f"🤝 *Connection Request*\n{my_uname} wants to link accounts with you.",
+                         reply_markup=markup, parse_mode="Markdown")
+        bot.send_message(message.chat.id, f"⏳ Request sent to {friend_uname}. Waiting for them...")
+        del data["pending_codes"][code]
+        save_data(data)
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Could not reach that user.")
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("accept_") or call.data.startswith("decline_"))
+def handle_connection_response(call):
+    parts     = call.data.split("_")
+    action    = parts[0]
+    tgt_uid   = parts[1]
+    tgt_uname = parts[2] if len(parts) > 2 else tgt_uid
+    my_uid    = str(call.from_user.id)
+    if action == "accept":
+        data = load_data()
+        data["connections"].setdefault(my_uid, [])
+        data["connections"].setdefault(tgt_uid, [])
+        if tgt_uid not in data["connections"][my_uid]:
+            data["connections"][my_uid].append(tgt_uid)
+            data["connections"][tgt_uid].append(my_uid)
+            save_data(data)
+        mk = build_share_keyboard(my_uid, tgt_uid)
+        if mk:
+            bot.edit_message_text(
+                f"✅ Connected with {tgt_uname}!\n\n"
+                "👇 Select which of your channels they can broadcast to:",
+                call.message.chat.id, call.message.message_id, reply_markup=mk, parse_mode="Markdown")
+        else:
+            bot.edit_message_text(f"✅ Connected with {tgt_uname}!", call.message.chat.id, call.message.message_id)
+        try:
+            tmk = build_share_keyboard(tgt_uid, my_uid)
+            msg = (f"🎉 {call.from_user.first_name} accepted your request!\n\n"
+                   "👇 Select which of your channels they can broadcast to:")
+            if tmk:
+                bot.send_message(int(tgt_uid), msg, reply_markup=tmk, parse_mode="Markdown")
+            else:
+                bot.send_message(int(tgt_uid), f"🎉 {call.from_user.first_name} accepted!")
+        except Exception:
+            pass
+    elif action == "decline":
+        bot.edit_message_text("❌ Connection declined.", call.message.chat.id, call.message.message_id)
+
+# ════════════════════════════════════════════════════════
+#  BROADCAST FLOW
+# ════════════════════════════════════════════════════════
+@bot.callback_query_handler(func=lambda call: call.data.startswith("collab_select_"))
+def collab_select_cb(call):
+    uid    = str(call.from_user.id)
+    parts  = call.data.split("_")
+    tid    = parts[2]
+    tuname = "_".join(parts[3:])
+    user_broadcasts[uid] = {"type": "collab", "target_friend": tid, "selected_channels": []}
+    display = "All Collaborators'" if tid == "all" else f"{tuname}'s"
+    msg = bot.edit_message_text(
+        f"📝 *Collab Post to {display} Network*\n\nSend your message now:",
+        call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+    bot.register_next_step_handler(msg, process_collab_message)
+
+def process_collab_message(message):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    uid = str(message.from_user.id)
+    if uid not in user_broadcasts:
+        return
+    user_broadcasts[uid]["message_id"] = message.message_id
+    _show_bcast_style_picker(message.chat.id)
+
+def receive_broadcast_content(message, bcast_type):
+    if message.text in MENU_BUTTONS:
+        handle_menu_buttons(message)
+        return
+    uid = str(message.from_user.id)
+    user_broadcasts[uid] = {"message_id": message.message_id, "selected_channels": [], "type": bcast_type}
+    _show_bcast_style_picker(message.chat.id)
+
+def _show_bcast_style_picker(chat_id):
+    markup = InlineKeyboardMarkup()
+    markup.row(InlineKeyboardButton("📢 All Valid Channels", callback_data="bcast_all"))
+    markup.row(InlineKeyboardButton("🎯 Select Specific",   callback_data="bcast_select"))
+    markup.row(InlineKeyboardButton("❌ Cancel",            callback_data="bcast_cancel"))
+    bot.send_message(chat_id, "✅ Message received! How do you want to send?", reply_markup=markup)
+
+def _resolve_target_channels(uid, btype, data):
+    if btype == "personal":
+        return {cid: info for cid, info in data.get("channels", {}).items()
+                if str(info.get("added_by_id")) == uid}
+    if btype == "collab":
+        tf = user_broadcasts[uid].get("target_friend", "all")
+        return {cid: info for cid, info in data.get("channels", {}).items()
+                if str(info.get("added_by_id")) != uid
+                and uid in info.get("shared_with", [])
+                and (tf == "all" or str(info.get("added_by_id")) == tf)}
+    if btype == "schedule":
+        return {cid: info for cid, info in data.get("channels", {}).items()
+                if str(info.get("added_by_id")) == uid}
+    return {}
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("bcast_"))
+def handle_bcast_cb(call):
+    uid    = str(call.from_user.id)
+    action = call.data
+    data   = load_data()
+
+    if action == "bcast_cancel":
+        bot.edit_message_text("❌ Broadcast cancelled.", call.message.chat.id, call.message.message_id)
+        user_broadcasts.pop(uid, None)
+        return
+
+    if uid not in user_broadcasts:
+        bot.answer_callback_query(call.id, "Session expired.", show_alert=True)
+        return
+
+    btype           = user_broadcasts[uid]["type"]
+    target_channels = _resolve_target_channels(uid, btype, data)
+
+    if not target_channels and action not in ("bcast_select",):
+        bot.edit_message_text("❌ No channels available.", call.message.chat.id, call.message.message_id)
+        return
+
+    if action in ("bcast_all", "bcast_send_selective"):
+        selected = (list(target_channels.keys()) if action == "bcast_all"
+                    else user_broadcasts[uid]["selected_channels"])
+        if not selected:
+            bot.answer_callback_query(call.id, "⚠️ Select at least one channel!", show_alert=True)
+            return
+        bot.edit_message_text("⏳ Sending...", call.message.chat.id, call.message.message_id)
+        sent, failed = do_broadcast(selected, uid, user_broadcasts[uid]["message_id"], uid, data)
+        bot.edit_message_text(
+            f"✅ *Done!*\n\n✅ Sent: *{sent}*   ❌ Failed: *{failed}*",
+            call.message.chat.id, call.message.message_id, parse_mode="Markdown")
+        del user_broadcasts[uid]
+
+    elif action == "bcast_select":
+        bot.edit_message_text("🎯 Tap to pick channels:",
+                              call.message.chat.id, call.message.message_id,
+                              reply_markup=build_channel_select_keyboard(uid, target_channels, "bcast_send_selective"))
+
+    elif action.startswith("bcast_toggle_"):
+        cid = action[len("bcast_toggle_"):]
+        sel = user_broadcasts[uid]["selected_channels"]
+        sel.remove(cid) if cid in sel else sel.append(cid)
+        confirm_cb = ("sched_channels_done" if btype == "schedule" else "bcast_send_selective")
+        bot.edit_message_reply_markup(
+            call.message.chat.id, call.message.message_id,
+            reply_markup=build_channel_select_keyboard(uid, target_channels, confirm_cb))
+
+# ════════════════════════════════════════════════════════
+#  CHANNEL AUTO-DETECTION
+# ════════════════════════════════════════════════════════
+@bot.my_chat_member_handler()
+def on_my_chat_member(update):
+    chat, new = update.chat, update.new_chat_member
+    if chat.type != "channel":
+        return
+    cid   = str(chat.id)
+    title = chat.title or cid
+    uid   = str(update.from_user.id)
+    uname = f"@{update.from_user.username}" if update.from_user.username else uid
+    data  = load_data()
+    if new.status in ("administrator", "creator"):
+        if cid not in data["channels"]:
+            data["channels"][cid] = {"label": title, "added_by_id": uid,
+                                     "added_by_username": uname, "shared_with": []}
+            save_data(data)
+            try:
+                bot.send_message(int(uid), f"✅ *Channel registered!*\n`{title}` linked to your account.",
+                                 parse_mode="Markdown")
+            except Exception:
+                pass
+    elif new.status in ("kicked", "left"):
+        if cid in data["channels"]:
+            del data["channels"][cid]
+            save_data(data)
+            try:
+                bot.send_message(int(uid), f"⚠️ *Removed from {title}.*", parse_mode="Markdown")
+            except Exception:
+                pass
+
+@bot.channel_post_handler(func=lambda m: True)
+def auto_detect_channel(msg):
+    cid   = str(msg.chat.id)
+    title = msg.chat.title or cid
+    data  = load_data()
+    if cid not in data.get("channels", {}):
+        data["channels"][cid] = {"label": title, "added_by_id": None,
+                                  "added_by_username": "Auto-detected", "shared_with": []}
+        save_data(data)
+        log.info(f"Auto-detected channel: {title}")
+
+@bot.message_handler(commands=["scan_channels"])
+def cmd_scan_channels(msg):
+    data  = load_data()
+    uid   = str(msg.from_user.id)
+    owned = {cid: info for cid, info in data.get("channels", {}).items()
+             if str(info.get("added_by_id")) == uid or uid in info.get("shared_with", [])}
+    if not owned:
+        bot.send_message(msg.chat.id, "📂 No channels found.")
+        return
+    sm = bot.send_message(msg.chat.id, "🔍 Scanning your channels...")
+    active, removed = [], []
+    for cid, info in owned.items():
+        try:
+            if bot.get_chat_member(cid, bot.get_me().id).status in ("administrator", "creator"):
+                tag = "👑" if str(info.get("added_by_id")) == uid else "🤝"
+                active.append(f"{tag} {info.get('label', cid)}")
+            else:
+                del data["channels"][cid]
+                removed.append(cid)
+        except Exception:
+            if cid in data["channels"]:
+                del data["channels"][cid]
+            removed.append(cid)
+        time.sleep(0.3)
+    save_data(data)
+    body = "\n".join(f"• {c}" for c in active) if active else "_None_"
+    bot.edit_message_text(
+        f"✅ *Scan complete!*\n\n📡 Active: *{len(active)}*   🗑 Removed: *{len(removed)}*\n\n{body}",
+        msg.chat.id, sm.message_id, parse_mode="Markdown")
+
+# ════════════════════════════════════════════════════════
+#  RUN
+# ════════════════════════════════════════════════════════
+if __name__ == "__main__":
+    log.info("BroadcastPro starting...")
+    bot.infinity_polling(
+        allowed_updates=["message", "callback_query", "channel_post", "my_chat_member"],
+        timeout=30, long_polling_timeout=30
+    )
